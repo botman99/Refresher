@@ -4,8 +4,10 @@ using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Timers;
 using Task = System.Threading.Tasks.Task;
@@ -30,9 +32,10 @@ namespace Refresher
 	/// </para>
 	/// </remarks>
 	[PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
-	[ProvideAutoLoad(UIContextGuids80.NoSolution,	PackageAutoLoadFlags.BackgroundLoad)]
-	[ProvideAutoLoad(UIContextGuids80.EmptySolution,	PackageAutoLoadFlags.BackgroundLoad)]
-	[ProvideAutoLoad(VSConstants.UICONTEXT.SolutionOpening_string,	PackageAutoLoadFlags.BackgroundLoad)]
+	[ProvideAutoLoad(UIContextGuids80.NoSolution, PackageAutoLoadFlags.BackgroundLoad)]
+	[ProvideAutoLoad(UIContextGuids80.EmptySolution, PackageAutoLoadFlags.BackgroundLoad)]
+	[ProvideAutoLoad(VSConstants.UICONTEXT.SolutionOpening_string, PackageAutoLoadFlags.BackgroundLoad)]
+	[ProvideOptionPage(typeof(WpfOptionsPage), "Refresher", "General", 0, 0, true)]
 	[Guid(RefresherPackage.PackageGuidString)]
 	public sealed class RefresherPackage : AsyncPackage, IVsSolutionEvents, IVsSolutionEvents7
 	{
@@ -45,6 +48,7 @@ namespace Refresher
 		private uint _vsSolutionEventsCookie;
 
 		private System.Timers.Timer CheckEditorWindowsTimer = new System.Timers.Timer();
+		private int CheckEditorWindowsCounter = 0;
 
 		private DTE dte;
 		private DocumentEvents documentEvents;
@@ -63,7 +67,15 @@ namespace Refresher
 		private object Delete_LockObject = new Object();
 		private Dictionary<string, long> DeleteFileList = new Dictionary<string, long>();
 
+		private string SolutionFolder = "";
+
+		private WpfOptionsPage wpfOptions = null;
+
+		private bool bIsLoggingEnabled = false;  // this caches the state of LoggingEnabled so we can tell if it goes from false to true
+		private string LogFilename = "";
+
 		#region Package Members
+
 
 		/// <summary>
 		/// Initialization of the package; this method is called right after the package is sited, so this is the place
@@ -74,13 +86,35 @@ namespace Refresher
 		/// <returns>A task representing the async work of package initialization, or an already completed task if there is none. Do not return null from this method.</returns>
 		protected override async Task InitializeAsync(CancellationToken cancellationToken, IProgress<ServiceProgressData> progress)
 		{
+//			await KnownUIContexts.SolutionExistsAndFullyLoadedContext;  // wait for the solution to fully load (this causes a hang with the Tools -> Options page settings)
+
 			// When initialized asynchronously, the current thread may be a background thread at this point.
 			// Do any initialization that requires the UI thread after switching to the UI thread.
 			await this.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
 
+			// get the Tools -> Options page for Refresher settings
+			wpfOptions = (WpfOptionsPage)GetDialogPage(typeof(WpfOptionsPage));
+			if (wpfOptions != null)
+			{
+				bIsLoggingEnabled = wpfOptions.EnableLogging;
+				wpfOptions.PropertyChanged += OnOptionsPropertyChanged;
+			}
+
 			// Subscribe to solution events (so we can detect when the solution/folder is loaded)
 			IVsSolution sol = (IVsSolution)GetGlobalService(typeof(SVsSolution));
-			sol.AdviseSolutionEvents(this, out _vsSolutionEventsCookie);
+			if (sol != null)
+			{
+				sol.AdviseSolutionEvents(this, out _vsSolutionEventsCookie);
+
+				if (sol.GetSolutionInfo(out string _solutionFolder, out string _solutionFile, out string _solutionUserOptions) == VSConstants.S_OK)
+				{
+					if ((_solutionFolder != null) && (_solutionFolder != ""))
+					{
+						SolutionOrFolderLoaded();
+						CreateLogFileIfEnabled();
+					}
+				}
+			}
 
 			dte = Package.GetGlobalService(typeof(DTE)) as DTE;
 			if (dte != null)
@@ -89,25 +123,39 @@ namespace Refresher
 				documentEvents.DocumentOpened += OnDocumentOpened;
 				documentEvents.DocumentClosing += OnDocumentClosing;
 			}
+		}
 
-			// When the Solution/Folder is loaded, files that were previously opened in the editor will be opened, but not loaded.
-			// The OnDocumentOpened callback will only be called for the editor window with focus.  It will get the file watcher
-			// created, but the other editor windows won't get a file watcher until you click on them to force the file to load.
-			// This timer keeps checking for any open editor windows (whether active or not) and will
-			// create the file watcher for the files in those unfocused windows.
-			CheckEditorWindowsTimer.Interval = 1000;
-			CheckEditorWindowsTimer.AutoReset = true;
-			CheckEditorWindowsTimer.Elapsed += OnEditorWindowsTimerEvent;
-			CheckEditorWindowsTimer.Enabled = true;
+		private void OnOptionsPropertyChanged(object sender, PropertyChangedEventArgs e)
+		{
+			ThreadHelper.ThrowIfNotOnUIThread();
 
-			RefreshTimer.Interval = 50;
-			RefreshTimer.AutoReset = true;
-			RefreshTimer.Elapsed += OnRefreshTimerEvent;
-			RefreshTimer.Enabled = true;
+			if (e.PropertyName == "EnableLogging")
+			{
+				if (!bIsLoggingEnabled)
+				{
+					bIsLoggingEnabled = wpfOptions.EnableLogging;
+
+					CreateLogFileIfEnabled();
+
+					string message = $"You should restart Visual Studio after enabling the Refresher logging.";
+					VsShellUtilities.ShowMessageBox(this, message, "Refresher", OLEMSGICON.OLEMSGICON_WARNING, OLEMSGBUTTON.OLEMSGBUTTON_OK, OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
+				}
+			}
+			else if (e.PropertyName == "")
+			{
+			}
 		}
 
 		private void OnEditorWindowsTimerEvent(object sender, ElapsedEventArgs e)
 		{
+			CheckEditorWindowsCounter++;
+			if (CheckEditorWindowsCounter == 30)  // stop the timer after 30 seconds (to allow for slow loading of very large solutions)
+			{
+				CheckEditorWindowsTimer.Stop();
+			}
+
+			Log(string.Format("OnEditorWindowsTimerEvent {0}", CheckEditorWindowsCounter));
+
 			CheckEditorWindowsAsync().GetAwaiter();
 		}
 
@@ -149,9 +197,9 @@ namespace Refresher
 				{
 					foreach (string file in EditorFiles)
 					{
-						document_files.Add(file);
+						string message = string.Format("Add Watcher from CheckEditorWindowsAsync for {0}", file);
 
-						AddWatchers(file);
+						AddWatchers(file, message);
 					}
 				}
 			}
@@ -207,10 +255,14 @@ namespace Refresher
 			// RunningDocumentTable access must be done on the UI thread, so we need to switch to it here
 			await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
 
+			Log(string.Format("Refresh Document for {0}", Filename));
+
 			try
 			{
 				if (!File.Exists(Filename))
 				{
+					Log(string.Format("Refresh Document file doesn't exist for {0}", Filename));
+
 					return;
 				}
 
@@ -238,6 +290,8 @@ namespace Refresher
 									{
 										Marshal.Release(docDataPtr);
 
+										Log(string.Format("Refresh Document rejected by user {0}", Filename));
+
 										return;
 									}
 								}
@@ -245,6 +299,8 @@ namespace Refresher
 
 							if (persistDocData != null)
 							{
+								Log(string.Format("Refresh Document reload document data in editor for {0}", Filename));
+
 								hr = persistDocData.ReloadDocData(0);
 							}
 						}
@@ -300,11 +356,13 @@ namespace Refresher
 		{
 			ThreadHelper.ThrowIfNotOnUIThread();
 
+			Log(string.Format("Document opened for {0}", document.FullName));
+
 			try
 			{
-				document_files.Add(document.FullName);
+				string message = string.Format("Add Watcher from OnDocumentOpened for {0}", document.FullName);
 
-				AddWatchers(document.FullName);
+				AddWatchers(document.FullName, message);
 			}
 			catch
 			{
@@ -315,13 +373,10 @@ namespace Refresher
 		{
 			ThreadHelper.ThrowIfNotOnUIThread();
 
+			Log(string.Format("Document closed for {0}", document.FullName));
+
 			try
 			{
-				if (document_files.Contains(document.FullName))
-				{
-					document_files.Remove(document.FullName);
-				}
-
 				RemoveWatchers(document.FullName);
 			}
 			catch
@@ -329,8 +384,17 @@ namespace Refresher
 			}
 		}
 
-		void AddWatchers(string filepath)
+		void AddWatchers(string filepath, string log_message)
 		{
+			if (document_files.Contains(filepath))
+			{
+				return;
+			}
+
+			Log(log_message);
+
+			document_files.Add(filepath);
+
 			try
 			{
 				if (!lastwrite_watchers.ContainsKey(filepath))
@@ -373,6 +437,15 @@ namespace Refresher
 
 		void RemoveWatchers(string filepath)
 		{
+			if (!document_files.Contains(filepath))
+			{
+				return;
+			}
+
+			Log(string.Format("Remove Watcher for {0}", filepath));
+
+			document_files.Remove(filepath);
+
 			try
 			{
 				if (lastwrite_watchers.ContainsKey(filepath))
@@ -420,8 +493,6 @@ namespace Refresher
 		{
 			try
 			{
-				document_files.Clear();
-
 				lock (Refresh_LockObject)
 				{
 					RefreshFileList.Clear();
@@ -447,6 +518,8 @@ namespace Refresher
 				}
 
 				directory_watchers.Clear();
+
+				document_files.Clear();
 			}
 			catch
 			{
@@ -461,6 +534,8 @@ namespace Refresher
 				{
 					if (!RefreshFileList.ContainsKey(args.FullPath))
 					{
+						Log(string.Format("LastWriteEvent for {0}", args.FullPath));
+
 						RefreshFileList.Add(args.FullPath, 0);
 					}
 				}
@@ -478,6 +553,8 @@ namespace Refresher
 				{
 					if (document_files.Contains(args.FullPath))
 					{
+						Log(string.Format("File Deleted for {0}", args.FullPath));
+
 						lock (Delete_LockObject)
 						{
 							long DeleteTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 500;  // defer Refresh by half a second
@@ -493,11 +570,15 @@ namespace Refresher
 				{
 					if (document_files.Contains(args.FullPath))
 					{
+						Log(string.Format("File Renamed for {0}", args.FullPath));
+
 						lock (Delete_LockObject)
 						{
 							// see if the renamed file was recently deleted...
 							if (DeleteFileList.ContainsKey(args.FullPath))
 							{
+								Log(string.Format("Remove file from Delete List for {0}", args.FullPath));
+
 								DeleteFileList.Remove(args.FullPath);  // don't delete it
 
 								// this file was deleted and then a temp file was renamed to the deleted file
@@ -557,6 +638,11 @@ namespace Refresher
 
 		public int OnAfterOpenSolution(object pUnkReserved, int fNewSolution)
 		{
+			ThreadHelper.ThrowIfNotOnUIThread();
+
+			SolutionOrFolderLoaded();
+			CreateLogFileIfEnabled();
+
 			return VSConstants.S_OK;
 		}
 
@@ -567,7 +653,11 @@ namespace Refresher
 
 		public int OnBeforeCloseSolution(object pUnkReserved)
 		{
+			CheckEditorWindowsTimer.Stop();
 			CheckEditorWindowsTimer.Enabled = false;
+
+			RefreshTimer.Stop();
+			RefreshTimer.Enabled = false;
 
 			return VSConstants.S_OK;
 		}
@@ -575,6 +665,8 @@ namespace Refresher
 		public int OnAfterCloseSolution(object pUnkReserved)
 		{
 			RemoveAllWatchers();
+
+			Log("Refresher stopping");
 
 			return VSConstants.S_OK;
 		}
@@ -587,6 +679,10 @@ namespace Refresher
 		#region IVsSolutionEvents7 interface functions
 		public void OnAfterOpenFolder(string folderPath)
 		{
+			ThreadHelper.ThrowIfNotOnUIThread();
+
+			SolutionOrFolderLoaded();
+			CreateLogFileIfEnabled();
 		}
 
 		public void OnQueryCloseFolder(string folderPath, ref int pfCancel)
@@ -595,12 +691,18 @@ namespace Refresher
 
 		public void OnBeforeCloseFolder(string folderPath)
 		{
+			CheckEditorWindowsTimer.Stop();
 			CheckEditorWindowsTimer.Enabled = false;
+
+			RefreshTimer.Stop();
+			RefreshTimer.Enabled = false;
 		}
 
 		public void OnAfterCloseFolder(string folderPath)
 		{
 			RemoveAllWatchers();
+
+			Log("Refresher stopping");
 		}
 
 		[Obsolete("This API is no longer supported by Visual Studio.")]
@@ -609,5 +711,96 @@ namespace Refresher
 
 		#endregion // IVsSolutionEvents7                       
 
+		private void SolutionOrFolderLoaded()
+		{
+			// When the Solution/Folder is loaded, files that were previously opened in the editor will be opened, but not loaded.
+			// The OnDocumentOpened callback will only be called for the editor window with focus.  It will get the file watcher
+			// created, but the other editor windows won't get a file watcher until you click on them to force the file to load.
+			// This timer keeps checking for any open editor windows (whether active or not) and will
+			// create the file watcher for the files in those unfocused windows.
+			CheckEditorWindowsTimer.Interval = 1000;
+			CheckEditorWindowsTimer.AutoReset = true;
+			CheckEditorWindowsTimer.Elapsed += OnEditorWindowsTimerEvent;
+			CheckEditorWindowsTimer.Enabled = true;
+
+			RefreshTimer.Interval = 50;
+			RefreshTimer.AutoReset = true;
+			RefreshTimer.Elapsed += OnRefreshTimerEvent;
+			RefreshTimer.Enabled = true;
+		}
+
+		private void CreateLogFileIfEnabled()
+		{
+			ThreadHelper.ThrowIfNotOnUIThread();
+
+			IVsSolution sol = (IVsSolution)GetService(typeof(SVsSolution));
+			if (sol != null)
+			{
+				if (sol.GetSolutionInfo(out SolutionFolder, out string solutionFile, out string solutionUserOptions) == VSConstants.S_OK)
+				{
+					if ((SolutionFolder != null) && (SolutionFolder != "") && bIsLoggingEnabled)
+					{
+						DateTime now = DateTime.Now.ToLocalTime();
+						string DateString = now.ToString("yyyy-MM-dd_HH-mm-ss");
+						LogFilename = SolutionFolder + string.Format("{0}-{1}{2}", "Refresher", DateString, ".log");
+						Log("Refresher started");
+
+						DeleteOldLogFiles();
+					}
+				}
+			}
+		}
+
+		public void Log(string message)
+		{
+			if (!bIsLoggingEnabled || LogFilename == "")
+			{
+				return;
+			}
+
+			DateTime now = DateTime.Now.ToLocalTime();
+			string output_message = "";
+
+			using (StreamWriter sw = File.AppendText(LogFilename))
+			{
+				output_message += now.ToString("yyyy/MM/dd HH:mm:ss:fff ");
+				output_message += message;
+
+				sw.WriteLine(output_message);
+				sw.Flush();
+			}
+		}
+
+		private void DeleteOldLogFiles()
+		{
+			string RegExString = "Refresher" + @"\-\d\d\d\d\-\d\d\-\d\d_\d\d\-\d\d\-\d\d\" + ".log";
+
+			string[] AllFiles = Directory.GetFiles(Path.Combine(SolutionFolder, "."));
+
+			List<string> LogFiles = new List<string>();			
+
+			foreach (string file in AllFiles)
+			{
+				var Result = Regex.Match(file, RegExString);
+
+				if (Result.Success && Result.Groups.Count == 1)
+				{
+					LogFiles.Add(file);
+				}
+			}
+
+			int NumLogFiles = wpfOptions != null ? wpfOptions.NumLogFiles : 5;
+
+			if (LogFiles.Count > NumLogFiles)
+			{
+				LogFiles.Sort();
+
+				while (LogFiles.Count > NumLogFiles)
+				{
+					File.Delete(LogFiles[0]);  // remove the oldest log file (first in the sorted list)
+					LogFiles.RemoveAt(0);
+				}
+			}
+		}
 	}
 }
